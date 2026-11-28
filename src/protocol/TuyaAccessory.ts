@@ -162,6 +162,7 @@ class TuyaAccessory extends EventEmitter {
         this._socket._errorReconnect = null
       }
 
+      this._cachedBuffer = Buffer.allocUnsafe(0)
       this._socket.setKeepAlive(true)
       this._socket.setNoDelay(true)
 
@@ -276,6 +277,9 @@ class TuyaAccessory extends EventEmitter {
         return process.nextTick(this._socket.reconnect.bind(this))
       }
 
+      clearTimeout(this._socket._connTimeout!)
+      clearTimeout(this._socket._pinger!)
+      this._msgQueue.remove(() => true)
       this._socket.destroy()
 
       let delay = 5000

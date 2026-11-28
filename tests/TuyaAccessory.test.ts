@@ -64,7 +64,7 @@ function buildFrame(cmd: number, payload: Buffer): Buffer {
 
 // Build a v3.4 frame the way a device does: AES-128-ECB payload after a 4-byte
 // retcode, then an HMAC-SHA256 of everything before it.
-function build34Frame(cmd: number, plaintext: Buffer, key: string, { badHmac = false } = {}): Buffer {
+function build34Frame(cmd: number, plaintext: Buffer, key: string | Buffer, { badHmac = false } = {}): Buffer {
   const cipher = crypto.createCipheriv('aes-128-ecb', key, null)
   const body = Buffer.concat([Buffer.alloc(4), cipher.update(plaintext), cipher.final()])
   const header = Buffer.alloc(16)
@@ -245,6 +245,48 @@ describe('TuyaAccessory', () => {
       // Should have logged info and NOT destroyed the socket immediately
       expect(log.info).toHaveBeenCalled()
     })
+
+    it('keeps the next connection alive after a failed attempt times out', async () => {
+      const acc = new TuyaAccessory(makeProps({ connect: true, connectTimeout: 8 }) as any)
+      const failed = lastSocket
+      const refused: NodeJS.ErrnoException = new Error('refused')
+      refused.code = 'ECONNREFUSED'
+      failed.emit('error', refused)
+
+      await vi.advanceTimersByTimeAsync(5000)
+      const healthy = lastSocket
+      expect(healthy).not.toBe(failed)
+      const errors: Error[] = []
+      healthy.on('error', (err: Error) => errors.push(err))
+      healthy.emit('connect')
+
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(errors).toEqual([])
+      expect(healthy.destroy).not.toHaveBeenCalled()
+      expect(acc.connected).toBe(true)
+    })
+
+    it('times the next connection out by its own heartbeats only', async () => {
+      new TuyaAccessory(makeProps({ connect: true }) as any)
+      const dropped = lastSocket
+      dropped.emit('connect')
+      await vi.advanceTimersByTimeAsync(2000)
+      const timedOut: NodeJS.ErrnoException = new Error('timed out')
+      timedOut.code = 'ETIMEDOUT'
+      dropped.emit('error', timedOut)
+
+      await vi.advanceTimersByTimeAsync(5000)
+      const next = lastSocket
+      expect(next).not.toBe(dropped)
+      const errors: string[] = []
+      next.on('error', (err: Error) => errors.push(err.message))
+      next.emit('connect')
+
+      await vi.advanceTimersByTimeAsync(33000)
+      expect(errors).toEqual([])
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(errors).toEqual(['ERR_PING_TIMED_OUT'])
+    })
   })
 
   // ── _send() returns false when not connected ──────────────────────────────────
@@ -348,6 +390,36 @@ describe('TuyaAccessory', () => {
       const frame = buildFrame(7, Buffer.from(''))
       expect(() => lastSocket.emit('data', frame)).not.toThrow()
     })
+
+    const encrypt33 = (json: unknown) => {
+      const cipher = crypto.createCipheriv('aes-128-ecb', 'abcdef1234567890', null)
+      return Buffer.concat([cipher.update(JSON.stringify(json)), cipher.final()])
+    }
+
+    it.each(['ECONNRESET', 'ETIMEDOUT'])(
+      'reads the first status reply after %s without bytes left over from the old connection',
+      async (code) => {
+        const acc = makeV33Accessory()
+        const changes = vi.fn()
+        acc.on('change', changes)
+        const push = buildFrame(
+          8,
+          Buffer.concat([Buffer.from('3.3'), Buffer.alloc(12), encrypt33({ dps: { '1': false } })]),
+        )
+        lastSocket.emit('data', push.subarray(0, 30))
+        const dropped: NodeJS.ErrnoException = new Error(code)
+        dropped.code = code
+        lastSocket.emit('error', dropped)
+        lastSocket.emit('close')
+
+        await vi.advanceTimersByTimeAsync(5000)
+        lastSocket.emit('connect')
+        lastSocket.emit('data', buildFrame(10, Buffer.concat([Buffer.alloc(4), encrypt33({ dps: { '1': true } })])))
+        await drainQueue()
+
+        expect(changes).toHaveBeenCalledWith({ '1': true }, expect.anything())
+      },
+    )
   })
 
   // ── _change() ────────────────────────────────────────────────────────────────
@@ -469,6 +541,25 @@ describe('TuyaAccessory', () => {
       lastSocket.on('error', (err: Error) => socketErrors.push(err))
     })
 
+    async function completeHandshake(socket: any): Promise<Buffer> {
+      const randomBytes = vi.spyOn(crypto, 'randomBytes').mockReturnValueOnce(Buffer.alloc(16, 0x11) as any)
+      socket.emit('connect')
+      socket.emit('ready')
+      randomBytes.mockRestore()
+      const [hello] = socket.write.mock.calls.find(([frame]: [Buffer]) => frame.readUInt32BE(8) === 3)
+      const decipher = crypto.createDecipheriv('aes-128-ecb', key, null)
+      decipher.setAutoPadding(false)
+      const localNonce = decipher.update(hello.subarray(16, hello.length - 36)).subarray(0, 16)
+      const remoteNonce = Buffer.alloc(16, 0x22)
+      const localHmac = crypto.createHmac('sha256', key).update(localNonce).digest()
+      socket.emit('data', build34Frame(4, Buffer.concat([remoteNonce, localHmac]), key))
+      await drainQueue()
+
+      const cipher = crypto.createCipheriv('aes-128-ecb', key, null)
+      cipher.setAutoPadding(false)
+      return cipher.update(Buffer.from(localNonce.map((byte: number, i: number) => byte ^ remoteNonce[i])))
+    }
+
     it('reports a status frame with a bad HMAC as a socket error', async () => {
       lastSocket.emit('data', build34Frame(8, Buffer.from('{"dps":{"1":true}}'), key, { badHmac: true }))
       await drainQueue()
@@ -481,11 +572,38 @@ describe('TuyaAccessory', () => {
       const changes = vi.fn()
       acc.on('change', changes)
 
-      lastSocket.emit('data', build34Frame(8, Buffer.from('{"dps":{"1":true}}'), key, { badHmac: true }))
-      lastSocket.emit('data', build34Frame(8, Buffer.from('{"dps":{"1":false}}'), key))
+      const rejected = lastSocket
+      rejected.emit('data', build34Frame(8, Buffer.from('{"dps":{"1":true}}'), key, { badHmac: true }))
+      await drainQueue()
+      await vi.advanceTimersByTimeAsync(5000)
+      const next = lastSocket
+      expect(next).not.toBe(rejected)
+      const sessionKey = await completeHandshake(next)
+      next.emit('data', build34Frame(8, Buffer.from('{"dps":{"1":false}}'), sessionKey))
       await drainQueue()
 
       expect(changes).toHaveBeenCalledWith({ '1': false }, expect.anything())
+    })
+
+    it('does not let a heartbeat queued behind a bad frame drive the next connection', async () => {
+      const rejected = lastSocket
+      rejected.emit(
+        'data',
+        Buffer.concat([
+          build34Frame(8, Buffer.from('{"dps":{"1":true}}'), key, { badHmac: true }),
+          build34Frame(9, Buffer.alloc(0), key),
+        ]),
+      )
+      await drainQueue()
+
+      await vi.advanceTimersByTimeAsync(5000)
+      const next = lastSocket
+      expect(next).not.toBe(rejected)
+      await completeHandshake(next)
+
+      await vi.advanceTimersByTimeAsync(20000)
+      const heartbeats = next.write.mock.calls.filter(([frame]: [Buffer]) => frame.readUInt32BE(8) === 9)
+      expect(heartbeats).toHaveLength(1)
     })
 
     it('reports a handshake reply signed with another key as a socket error', async () => {
@@ -629,13 +747,29 @@ describe('TuyaAccessory', () => {
         acc.on('change', changes)
       })
 
-      const statusFrame = (dps: Record<string, unknown>, retcode = true) =>
+      const statusFrame = (dps: Record<string, unknown>, retcode = true, frameKey = Buffer.from(key)) =>
         encryptV35Frame(
           8,
           1,
           Buffer.concat([retcode ? Buffer.alloc(4) : Buffer.alloc(0), Buffer.from(JSON.stringify({ dps }))]),
-          Buffer.from(key),
+          frameKey,
         )
+
+      async function completeHandshake(socket: any): Promise<Buffer> {
+        socket.emit('connect')
+        socket.emit('ready')
+        const hellos = socket.write.mock.calls.filter(([frame]: [Buffer]) => frame.readUInt32BE(10) === 3)
+        const localNonce = decryptV35Frame(hellos.at(-1)[0], Buffer.from(key)).plaintext
+        const remoteNonce = crypto.randomBytes(16)
+        const localHmac = crypto.createHmac('sha256', key).update(localNonce).digest()
+        const reply = Buffer.concat([Buffer.alloc(4), remoteNonce, localHmac])
+        socket.emit('data', encryptV35Frame(4, 1, reply, Buffer.from(key)))
+        await drainQueue()
+
+        const xored = Buffer.from(localNonce.map((byte: number, i: number) => byte ^ remoteNonce[i]))
+        const cipher = crypto.createCipheriv('aes-128-gcm', Buffer.from(key), localNonce.subarray(0, 12))
+        return Buffer.concat([cipher.update(xored), cipher.final()])
+      }
 
       it('selects 6699 framing when the version is configured as a JSON number', () => {
         const numeric = new TuyaAccessory(makeProps({ version: 3.5 }) as any)
@@ -705,12 +839,38 @@ describe('TuyaAccessory', () => {
       })
 
       it('keeps processing frames after a rejected handshake reply', async () => {
-        lastSocket.emit('ready')
-        lastSocket.emit('data', encryptV35Frame(4, 1, Buffer.alloc(20), Buffer.from(key)))
-        lastSocket.emit('data', statusFrame({ '1': true }))
+        const rejected = lastSocket
+        rejected.emit('ready')
+        rejected.emit('data', encryptV35Frame(4, 1, Buffer.alloc(20), Buffer.from(key)))
+        await drainQueue()
+        await vi.advanceTimersByTimeAsync(5000)
+        const next = lastSocket
+        expect(next).not.toBe(rejected)
+        const sessionKey = await completeHandshake(next)
+        next.emit('data', statusFrame({ '1': true }, true, sessionKey))
         await drainQueue()
 
         expect(changes).toHaveBeenCalledWith({ '1': true }, expect.anything())
+      })
+
+      it('completes the handshake on a reset connection without bytes left over from the old one', async () => {
+        const socket = lastSocket
+        const oldSessionKey = await completeHandshake(socket)
+        socket.emit('data', statusFrame({ '1': false, '2': 'x'.repeat(200) }, true, oldSessionKey).subarray(0, 30))
+        const reset: NodeJS.ErrnoException = new Error('reset')
+        reset.code = 'ECONNRESET'
+        socket.emit('error', reset)
+        socket.emit('close')
+        await new Promise((resolve) => process.nextTick(resolve))
+
+        const connects = vi.fn()
+        acc.on('connect', connects)
+        const sessionKey = await completeHandshake(socket)
+        expect(connects).toHaveBeenCalledTimes(1)
+        socket.emit('data', statusFrame({ '1': true }, true, sessionKey))
+        await drainQueue()
+
+        expect(changes).toHaveBeenLastCalledWith({ '1': true }, expect.anything())
       })
     })
   })
